@@ -393,6 +393,7 @@ struct ObjectMeta {
   static constexpr uint32_t kDom = 1u << 5;
   static constexpr uint32_t kSimdDim = 1u << 6;
   static constexpr uint32_t kSimt = 1u << 7;
+  static constexpr uint32_t kBroadcast = 1u << 8;
 
   uint32_t flags[kObjectBulk];
   CodeGenTmpl tmpl[kObjectBulk];
@@ -1042,11 +1043,14 @@ class BinaryOp : public NDObject {
   void Dump(bool verbose, std::ostringstream &oss) override;
   void Inspect(Inspector &sp) override;
   int GetOpType() const { return op_type_; }
+  uint8_t GetBrcMode() const { return brc_mode_; }
+  void SetBrcMode(uint8_t mode) { brc_mode_ = mode; }
 
   static void ShapeProp(NDObject *op, int64_t &sym_dim_next);
 
  protected:
   int op_type_;
+  uint8_t brc_mode_{vBinary::kBrcNone};
   _BinaryNormalizer norm_;
 };
 
@@ -1491,6 +1495,10 @@ class DVM_EXPORT CustomOp : public FlexOp {
     xout_ = xout;
     flags_ |= OBJ_FLAG_XOUT;
   }
+  uint32_t BrcCapableMask() const { return brc_capable_mask_; }
+  void SetBrcCapableMask(uint32_t mask) { brc_capable_mask_ = mask; }
+  uint32_t BrcScalarMask() const { return brc_scalar_mask_; }
+  void SetBrcScalarMask(uint32_t mask) { brc_scalar_mask_ = mask; }
 
   XOut *xout_{nullptr};
 
@@ -1498,6 +1506,8 @@ class DVM_EXPORT CustomOp : public FlexOp {
   NDSpaceData ndd_;
   ShapeWithRef shape_;
   uint64_t func_id_{0};
+  uint32_t brc_capable_mask_{0};
+  uint32_t brc_scalar_mask_{0};
 };
 
 class GraphTracker {

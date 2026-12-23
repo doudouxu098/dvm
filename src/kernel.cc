@@ -797,6 +797,278 @@ class CodeGenHelper {
 
   CodeGenHelper(VectorKernel &kernel, uint32_t xbuf_size, uint32_t pool_size)
       : xbuf_size_(xbuf_size), free_xbuf_(pool_size), kernel_(kernel) {}
+
+  __attribute__((noinline)) static uint8_t *GenerateWithScalarBroadcastFold(VectorKernel &kernel, int64_t live_peak,
+                                                                            uint8_t *code_ptr, uint64_t code_reserve) {
+    ScalarBroadcastFoldGuard fold(kernel, live_peak);
+    CodeGenHelper helper(kernel, kernel.tile_size_ * ITEM_SIZE[kernel.max_type_], live_peak);
+    auto code_end = helper.Generate(code_ptr, code_reserve);
+    ASSERT(static_cast<uint64_t>(code_end - code_ptr) + SIMD_BLOCK_SIZE <= code_reserve);
+    return code_end;
+  }
+
+  struct ScalarBroadcastFoldGuard {
+    static constexpr size_t kInlineOps = 256;
+    static constexpr size_t kInlineSaved = 32;
+
+    struct SavedSlot {
+      NDObject *consumer;
+      NDObject **slot;
+      NDObject *orig_brc;
+      uint8_t input_idx;
+    };
+
+    VectorKernel &kernel;
+    SavedSlot inline_saved[kInlineSaved];
+    std::vector<SavedSlot> heap_saved;
+    size_t saved_num{0};
+
+    void PushSaved(const SavedSlot &entry) {
+      if (likely(saved_num < kInlineSaved)) {
+        inline_saved[saved_num++] = entry;
+      } else {
+        heap_saved.push_back(entry);
+        saved_num++;
+      }
+    }
+
+    SavedSlot &SavedAt(size_t i) {
+      return likely(i < kInlineSaved) ? inline_saved[i] : heap_saved[i - kInlineSaved];
+    }
+
+    ScalarBroadcastFoldGuard(VectorKernel &k, int64_t &live_peak) : kernel(k) {
+      auto &objects = kernel.objects_;
+      const size_t n = objects.size();
+      int8_t inline_cand[kInlineOps];
+      std::unique_ptr<int8_t[]> heap_cand;
+      int8_t *cand = inline_cand;
+      bool has_cand = false;
+      bool has_custom_saved = false;
+
+      auto is_eligible_binary = [](NDObject *op) -> bool {
+        if (op->obj_id_ != kBinary) return false;
+        auto op_type = static_cast<BinaryOp *>(op)->GetOpType();
+        return op_type != BinaryOp::kAxpy && op_type >= kAdd;
+      };
+      auto is_cand = [&cand, n](NDObject *in) -> bool {
+        auto idx = static_cast<size_t>(in->index_);
+        return idx < n && cand[idx] > 0;
+      };
+
+      // Single forward pass (objects_ is topologically sorted: inputs always precede consumers).
+      for (auto op : objects) {
+        if (op->obj_id_ == kBroadcastTo) {
+          if (op->flags_ & OBJ_FLAG_DEAD) {
+            continue;
+          }
+          if (has_cand && op->lhs_ != nullptr && is_cand(op->lhs_)) {
+            cand[op->lhs_->index_] = -1;
+          }
+          if (op->lhs_ != nullptr && op->lhs_->nd_.dims().prod() == 1) {
+            if (!has_cand) {
+              if (unlikely(n > kInlineOps)) {
+                heap_cand.reset(new int8_t[n]);
+                cand = heap_cand.get();
+              }
+              std::memset(cand, 0, n);
+              has_cand = true;
+            }
+            cand[op->index_] = 1;
+          }
+          continue;
+        }
+        if (!has_cand) {
+          continue;
+        }
+        if (op->IsStore()) {
+          if (op->lhs_ != nullptr && is_cand(op->lhs_)) {
+            cand[op->lhs_->index_] = -1;
+          }
+          continue;
+        }
+        if (op->flags_ & OBJ_FLAG_DEAD) {
+          continue;
+        }
+        if (is_eligible_binary(op)) {
+          bool lhs_cand = is_cand(op->lhs_);
+          bool rhs_cand = is_cand(op->rhs_);
+          if (lhs_cand || rhs_cand) {
+            if (op->lhs_ == op->rhs_) {
+              cand[op->lhs_->index_] = -1;
+            } else if (lhs_cand && rhs_cand) {
+              cand[op->lhs_->index_] = -1;
+              cand[op->rhs_->index_] = 2;
+              PushSaved({op, &op->rhs_, op->rhs_, 1});
+            } else if (lhs_cand) {
+              cand[op->lhs_->index_] = 2;
+              PushSaved({op, &op->lhs_, op->lhs_, 0});
+            } else {
+              cand[op->rhs_->index_] = 2;
+              PushSaved({op, &op->rhs_, op->rhs_, 1});
+            }
+          }
+        } else if (op->obj_id_ == kCustom && static_cast<CustomOp *>(op)->BrcCapableMask() != 0) {
+          auto *custom = static_cast<CustomOp *>(op);
+          uint32_t cap_mask = custom->BrcCapableMask();
+          uint32_t matched_mask = 0;
+          auto check_slot = [&](NDObject *slot, uint8_t idx) {
+            if (slot != nullptr && is_cand(slot) && ((cap_mask >> idx) & 1u)) {
+              matched_mask |= (1u << idx);
+            }
+          };
+          check_slot(op->lhs_, 0);
+          check_slot(op->rhs_, 1);
+          if (op->flags_ & OBJ_FLAG_XHS) {
+            auto *xhs = custom->xhs_;
+            for (int i = 0; i < xhs->in_num; ++i) {
+              check_slot(xhs->data[i], static_cast<uint8_t>(i + 2));
+            }
+          }
+          // All-or-nothing for VF CustomOp so the device loop stays 100% branch-free for hardware VF pipelining.
+          if (matched_mask == cap_mask) {
+            has_custom_saved = true;
+            auto record_slot = [&](NDObject *&slot, uint8_t idx) {
+              if ((cap_mask >> idx) & 1u) {
+                cand[slot->index_] = 2;
+                PushSaved({op, &slot, slot, idx});
+              }
+            };
+            record_slot(op->lhs_, 0);
+            record_slot(op->rhs_, 1);
+            if (op->flags_ & OBJ_FLAG_XHS) {
+              auto *xhs = custom->xhs_;
+              for (int i = 0; i < xhs->in_num; ++i) {
+                record_slot(xhs->data[i], static_cast<uint8_t>(i + 2));
+              }
+            }
+          } else {
+            op->ForInput([&cand, &is_cand](NDObject *in) {
+              if (is_cand(in)) {
+                cand[in->index_] = -1;
+              }
+            });
+          }
+        } else {
+          op->ForInput([&cand, &is_cand](NDObject *in) {
+            if (is_cand(in)) {
+              cand[in->index_] = -1;
+            }
+          });
+        }
+      }
+      if (!has_cand || saved_num == 0) {
+        saved_num = 0;
+        return;
+      }
+
+      // For CustomOp (all-or-nothing), entries for the same consumer are contiguous in saved.
+      if (has_custom_saved) {
+        bool changed = true;
+        while (changed) {
+          changed = false;
+          for (size_t i = 0; i < saved_num;) {
+            auto *consumer = SavedAt(i).consumer;
+            size_t end = i + 1;
+            while (end < saved_num && SavedAt(end).consumer == consumer) {
+              ++end;
+            }
+            if (consumer->obj_id_ == kCustom) {
+              bool all_ok = true;
+              for (size_t k = i; k < end; ++k) {
+                auto idx = static_cast<size_t>(SavedAt(k).orig_brc->index_);
+                if (idx >= n || cand[idx] != 2) {
+                  all_ok = false;
+                  break;
+                }
+              }
+              if (!all_ok) {
+                for (size_t k = i; k < end; ++k) {
+                  auto idx = static_cast<size_t>(SavedAt(k).orig_brc->index_);
+                  if (idx < n && cand[idx] == 2) {
+                    cand[idx] = -1;
+                    changed = true;
+                  }
+                }
+              }
+            }
+            i = end;
+          }
+        }
+      }
+
+      // Compact saved in-place to only slots whose broadcast remained eligible (cand == 2).
+      size_t folded = 0;
+      uint64_t lead_align = kernel.LeadAlign();
+      for (size_t i = 0; i < saved_num; ++i) {
+        SavedSlot entry = SavedAt(i);
+        auto brc_idx = static_cast<size_t>(entry.orig_brc->index_);
+        if (brc_idx >= n || cand[brc_idx] != 2) {
+          continue;
+        }
+        SavedAt(folded++) = entry;
+        if (auto ndd = entry.orig_brc->Ndd()) {
+          ndd->UpdateStride(lead_align);
+        }
+        *(entry.slot) = entry.orig_brc->lhs_;
+        if (entry.consumer->obj_id_ == kBinary) {
+          static_cast<BinaryOp *>(entry.consumer)
+            ->SetBrcMode(entry.input_idx == 0 ? vBinary::kBrcLhs : vBinary::kBrcRhs);
+        } else {
+          auto *custom = static_cast<CustomOp *>(entry.consumer);
+          custom->SetBrcScalarMask(custom->BrcScalarMask() | (1u << entry.input_idx));
+        }
+      }
+      saved_num = folded;
+      heap_saved.resize(folded > kInlineSaved ? folded - kInlineSaved : 0);
+      if (saved_num == 0) {
+        return;
+      }
+
+      auto reset_analyze = [&objects]() {
+        constexpr uint32_t kAnalyzeFlags = OBJ_FLAG_FREE_LHS | OBJ_FLAG_FREE_RHS | OBJ_FLAG_REUSE_LHS |
+                                           OBJ_FLAG_REUSE_RHS | OBJ_FLAG_DEAD | OBJ_FLAG_STC_ALLOC;
+        for (auto op : objects) {
+          op->xbuf_ = 0;
+          op->reuse_dep_ = 0;
+          if (!op->IsStore()) {
+            op->flags_ &= ~kAnalyzeFlags;
+            if (op->flags_ & OBJ_FLAG_WORKSPACE) {
+              op->flags_ &= ~OBJ_FLAG_FLEX_REUSE_WS;
+            }
+          }
+        }
+      };
+      reset_analyze();
+      int64_t new_live_peak = kernel.Analyze();
+      if (unlikely(new_live_peak > live_peak)) {
+        Restore();
+        reset_analyze();
+        live_peak = kernel.Analyze();
+      } else {
+        live_peak = new_live_peak;
+      }
+    }
+
+    void Restore() {
+      for (size_t i = 0; i < saved_num; ++i) {
+        auto &s = SavedAt(i);
+        *(s.slot) = s.orig_brc;
+        if (s.consumer->obj_id_ == kBinary) {
+          static_cast<BinaryOp *>(s.consumer)->SetBrcMode(vBinary::kBrcNone);
+        } else {
+          static_cast<CustomOp *>(s.consumer)->SetBrcScalarMask(0);
+        }
+      }
+      heap_saved.clear();
+      saved_num = 0;
+    }
+
+    ~ScalarBroadcastFoldGuard() {
+      if (unlikely(saved_num > 0)) {
+        Restore();
+      }
+    }
+  };
   uint8_t *Generate(uint8_t *code_begin, uint64_t code_reserve) {
     forward_event_num_ = g_system.EventNum() - kernel_.tile_info_.event_reserve;
     uint64_t *code_ptr = reinterpret_cast<uint64_t *>(code_begin);
@@ -1677,13 +1949,15 @@ uint8_t *VectorKernel::DoCodeGen(uint64_t core_limit, uint8_t *code_ptr, uint64_
   }
   // codegen
   code_.block_dim_ = core_limit;
-  CodeGenHelper helper(*this, tile_size_ * ITEM_SIZE[max_type_], live_peak);
-  auto code_end = helper.Generate(code_ptr, code_reserve);
-  ASSERT(static_cast<uint64_t>(code_end - code_ptr) + SIMD_BLOCK_SIZE <= code_reserve);
-  return code_end;
+  return DoTileGen(live_peak, code_ptr, code_reserve);
 }
 
 uint8_t *VectorKernel::DoTileGen(int64_t live_peak, uint8_t *code_ptr, uint64_t code_reserve) {
+#ifndef DVM_ARCH_GPU
+  if (unlikely(tile_info_.flags & ObjectMeta::kBroadcast) && g_system.Arch() == AiCoreArch::kAiCore_C310) {
+    return CodeGenHelper::GenerateWithScalarBroadcastFold(*this, live_peak, code_ptr, code_reserve);
+  }
+#endif
   CodeGenHelper helper(*this, tile_size_ * ITEM_SIZE[max_type_], live_peak);
   auto code_end = helper.Generate(code_ptr, code_reserve);
   ASSERT(static_cast<uint64_t>(code_end - code_ptr) + SIMD_BLOCK_SIZE <= code_reserve);
@@ -1746,11 +2020,19 @@ void VectorKernel::Dump(std::ostringstream &oss, const std::string &indent, bool
 #define OP_LIVE_D(op) (op->xbuf_ == 1)
 #define OP_LIVE_S(op) (op->xbuf_ == 2)
 
-static inline bool RhsInplaceCheck(NDObject *obj) { return obj->MetaFlags() & ObjectMeta::kRhsReuse; }
+static inline bool RhsInplaceCheck(NDObject *obj) {
+  if (obj->obj_id_ == kBinary && static_cast<BinaryOp *>(obj)->GetBrcMode() == vBinary::kBrcRhs) {
+    return false;
+  }
+  return obj->MetaFlags() & ObjectMeta::kRhsReuse;
+}
 
 static inline bool LhsInplaceCheck(NDObject *obj) {
   if (obj->obj_id_ == kCast) {
     return (obj->type_id_ <= obj->lhs_->type_id_);
+  }
+  if (obj->obj_id_ == kBinary && static_cast<BinaryOp *>(obj)->GetBrcMode() == vBinary::kBrcLhs) {
+    return false;
   }
   return obj->MetaFlags() & ObjectMeta::kLhsReuse;
 }

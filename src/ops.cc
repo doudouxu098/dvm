@@ -2607,6 +2607,13 @@ uint64_t BinaryOp::Emit(VectorKernel &k) {
   op.xn = lhs_->xbuf_;
   op.xm = rhs_->xbuf_;
   op.count = nd_.stride_back();
+  op.brc_mode = brc_mode_;
+  if (op.brc_mode == vBinary::kBrcLhs &&
+      (op_type_ == kAdd || op_type_ == kMul || op_type_ == kMaximum || op_type_ == kMinimum ||
+       op_type_ == kLogicalAnd || op_type_ == kLogicalOr || op_type_ == kBitwiseAnd || op_type_ == kBitwiseOr)) {
+    std::swap(op.xn, op.xm);
+    op.brc_mode = vBinary::kBrcRhs;
+  }
   ASSERT(size_t(op_type_) < sizeof(binary_id_list) / sizeof(InsnIdTable));
   auto id = binary_id_list[op_type_].ids[type_id_];
   ASSERT(id != V_NONE);
@@ -2946,6 +2953,7 @@ void BroadcastOp::TileCollect(NDObject *op, TileInfo &info) {
   auto self = static_cast<BroadcastOp *>(op);
   auto &lhs_nd = op->lhs_->nd_.dims();
   auto &ndd = self->ndd_.dims;
+  info.flags |= ObjectMeta::kBroadcast;
   if (info.IsGen()) {
     uint64_t range_num = 0;
     bool in_broadcast = false;

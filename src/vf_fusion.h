@@ -131,6 +131,7 @@ struct VfProgram {
   const std::string nspace;
   const VfPayloadLayout payload;
   const size_t max_type_size;
+  const uint32_t brc_capable_mask;
   const char *const block_element_type;
   const char *const mask_suffix;
   const std::string mask_name;

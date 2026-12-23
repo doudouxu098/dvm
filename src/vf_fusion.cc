@@ -47,7 +47,7 @@ namespace dvm::pass {
 
 constexpr int kSameShapeMode = 2;
 
-constexpr char kVfCodegenVersion[] = "c310-vf-v26";
+constexpr char kVfCodegenVersion[] = "c310-vf-v28";
 
 using NodeSet = std::unordered_set<NDObject *>;
 
@@ -136,6 +136,22 @@ size_t MaxDataTypeByteSize(const VfPartition &partition) {
   update(partition.nodes);
   update(partition.outputs);
   return max_size;
+}
+
+uint32_t ComputeBrcCapableMask(const VfPartition &partition, size_t max_type_size) {
+  uint32_t mask = 0;
+  for (size_t i = 0; i < partition.inputs.size(); ++i) {
+    auto *in = partition.inputs[i];
+    if (in->GetObjectType() == kBroadcastTo && ITEM_SIZE[in->type_id_] == max_type_size) {
+      mask |= (1u << i);
+    }
+  }
+  return mask;
+}
+
+const char *BroadcastLoadMode(DataType type) {
+  const size_t type_size = ITEM_SIZE[type];
+  return type_size == sizeof(uint8_t) ? "BRC_B8" : type_size == sizeof(uint16_t) ? "BRC_B16" : "BRC_B32";
 }
 
 const char *LoadDistribution(DataType type, size_t max_type_size) {
@@ -629,6 +645,9 @@ std::string DescriptorKey(const VfPartition &partition) {
   for (auto *output : partition.outputs) {
     oss << node_ids.at(output) << ':' << output->type_id_ << ',';
   }
+  if (uint32_t brc_mask = ComputeBrcCapableMask(partition, MaxDataTypeByteSize(partition)); brc_mask != 0) {
+    oss << "|brc:" << brc_mask;
+  }
   return oss.str();
 }
 
@@ -747,6 +766,7 @@ VfProgram::VfProgram(const VfPartition &partition, std::string nspace)
       nspace(std::move(nspace)),
       payload(partition),
       max_type_size(MaxDataTypeByteSize(partition)),
+      brc_capable_mask(ComputeBrcCapableMask(partition, max_type_size)),
       block_element_type(max_type_size == sizeof(uint8_t)    ? "uint8_t"
                          : max_type_size == sizeof(uint16_t) ? "uint16_t"
                                                              : "uint32_t"),
@@ -777,6 +797,7 @@ VfFusionOp::VfFusionOp(const VfPartition &partition, uint64_t func_id)
     SetFlag(OBJ_FLAG_CUSTOM_ELEMWISE);
   }
   func_id_ = func_id;
+  SetBrcCapableMask(ComputeBrcCapableMask(partition, MaxDataTypeByteSize(partition)));
   shape_ = *partition.outputs.front()->shape_ref_;
   if (input_count_ > 2) {
     xhs_data_.in_num = static_cast<int>(input_count_ - 2);
@@ -818,6 +839,7 @@ NDObject *VfFusionOp::Clone(CloneHelper &h) {
 
   auto *clone = new VfFusionOp(partition, func_id_);
   clone->SetFlag(flags_ & OBJ_FLAG_CUSTOM_ELEMWISE);
+  clone->SetBrcCapableMask(BrcCapableMask());
   for (int i = 0; i < xout_data_.out_num; ++i) {
     h.SetClone(xout_data_.data[i], clone->xout_data_.data[i]);
   }
@@ -844,7 +866,12 @@ uint64_t VfFusionOp::EmitEx(uint64_t *payload) {
   std::array<uint64_t, kMaxPayloadWords * kPayloadSlotsPerWord> values{};
   size_t field = 0;
   for (size_t i = 0; i < input_count_; ++i) {
-    values[field++] = i == 0 ? lhs_->xbuf_ : i == 1 ? rhs_->xbuf_ : xhs_->data[i - 2]->xbuf_;
+    uint64_t xbuf = i == 0 ? lhs_->xbuf_ : i == 1 ? rhs_->xbuf_ : xhs_->data[i - 2]->xbuf_;
+    if ((brc_scalar_mask_ >> i) & 1u) {
+      ASSERT((xbuf & ~0x3ffffull) == 0);
+      xbuf |= (1ull << 18);
+    }
+    values[field++] = xbuf;
   }
   values[field++] = xbuf_;
   for (int i = 0; i < xout_data_.out_num; ++i) {
@@ -1104,10 +1131,21 @@ void VfCceSourceEmitter::EmitEntryPoint() {
 
 void VfCceSourceEmitter::EmitPayloadBindings() {
   size_t field = 0;
+  bool emitted_brc_flag = false;
   for (size_t i = 0; i < program_.partition.inputs.size(); ++i, ++field) {
     const auto type = program_.partition.inputs[i]->type_id_;
-    source_ << "  __ubuf__ " << DataTypeCpp(type) << " *in" << i << " = (__ubuf__ " << DataTypeCpp(type) << " *)"
-            << program_.payload.DecodeField(field) << ";\n";
+    if ((program_.brc_capable_mask >> i) & 1u) {
+      source_ << "  uint64_t raw_in" << i << " = " << program_.payload.DecodeField(field) << ";\n";
+      source_ << "  __ubuf__ " << DataTypeCpp(type) << " *in" << i << " = (__ubuf__ " << DataTypeCpp(type)
+              << " *)(raw_in" << i << " & 0x3ffffu);\n";
+      if (!emitted_brc_flag) {
+        source_ << "  const bool brc_all = (raw_in" << i << " >> 18) & 1u;\n";
+        emitted_brc_flag = true;
+      }
+    } else {
+      source_ << "  __ubuf__ " << DataTypeCpp(type) << " *in" << i << " = (__ubuf__ " << DataTypeCpp(type) << " *)"
+              << program_.payload.DecodeField(field) << ";\n";
+    }
   }
   for (size_t i = 0; i < program_.partition.outputs.size(); ++i, ++field) {
     const auto type = program_.partition.outputs[i]->type_id_;
@@ -1175,13 +1213,44 @@ void VfCceSourceEmitter::EmitBroadcastConstants() {
 void VfCceSourceEmitter::EmitChunkLoop() {
   source_ << "    uint32_t remaining = count;\n";
   source_ << "    uint16_t repeat = static_cast<uint16_t>((count + sregLower - 1) / sregLower);\n";
-  source_ << "    for (uint16_t i = 0; i < repeat; ++i) {\n";
-  source_ << "      vector_bool " << program_.mask_name << " = plt_" << program_.mask_suffix
-          << "(remaining, POST_UPDATE);\n";
-  EmitLoads();
-  EmitInstructions();
-  EmitStores();
-  source_ << "    }\n";
+  if (program_.brc_capable_mask != 0) {
+    source_ << "    if (brc_all) {\n";
+    for (size_t i = 0; i < program_.partition.inputs.size(); ++i) {
+      if ((program_.brc_capable_mask >> i) & 1u) {
+        source_ << "      vlds(vin" << i << ", in" << i << ", 0, "
+                << BroadcastLoadMode(program_.partition.inputs[i]->type_id_) << ");\n";
+      }
+    }
+    source_ << "      for (uint16_t i = 0; i < repeat; ++i) {\n";
+    source_ << "        vector_bool " << program_.mask_name << " = plt_" << program_.mask_suffix
+            << "(remaining, POST_UPDATE);\n";
+    for (size_t i = 0; i < program_.partition.inputs.size(); ++i) {
+      if (!((program_.brc_capable_mask >> i) & 1u)) {
+        source_ << "        vlds(vin" << i << ", in" << i << ", i * sregLower, "
+                << LoadDistribution(program_.partition.inputs[i]->type_id_, program_.max_type_size) << ");\n";
+      }
+    }
+    EmitInstructions();
+    EmitStores();
+    source_ << "      }\n";
+    source_ << "    } else {\n";
+    source_ << "      for (uint16_t i = 0; i < repeat; ++i) {\n";
+    source_ << "        vector_bool " << program_.mask_name << " = plt_" << program_.mask_suffix
+            << "(remaining, POST_UPDATE);\n";
+    EmitLoads();
+    EmitInstructions();
+    EmitStores();
+    source_ << "      }\n";
+    source_ << "    }\n";
+  } else {
+    source_ << "    for (uint16_t i = 0; i < repeat; ++i) {\n";
+    source_ << "      vector_bool " << program_.mask_name << " = plt_" << program_.mask_suffix
+            << "(remaining, POST_UPDATE);\n";
+    EmitLoads();
+    EmitInstructions();
+    EmitStores();
+    source_ << "    }\n";
+  }
 }
 
 void VfCceSourceEmitter::EmitLoads() {

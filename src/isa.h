@@ -517,23 +517,26 @@ struct vBinaryS {
 };
 
 struct vBinary {
+  enum BrcMode : uint64_t { kBrcNone = 0, kBrcLhs = 1, kBrcRhs = 2 };
   uint64_t xd;
   uint64_t xn;
   uint64_t xm;
   uint64_t count;
+  uint64_t brc_mode{kBrcNone};
   // pc[0]: xn(18)
-  // pc[1]: count(16) << 48 | xd(18) << 18 | xm(18)
+  // pc[1]: count(16) << 48 | brc_mode(2) << 40 | xd(18) << 18 | xm(18)
   __aicore_inline__ void Decode(bcodeptr_t pc, uint64_t head, vBinary &op) {
     op.xn = (head >> V_HEAD_EXT_OFFSET) & V_X_MASK;
     uint64_t data = pc[1];
     op.xm = data & V_X_MASK;
     op.xd = (data >> 18) & V_X_MASK;
+    op.brc_mode = (data >> 40) & 3;
     op.count = data >> 48;
   }
   __aicore_inline__ uint64_t Encode(bcodeptr_t pc, uint64_t id, const vBinary &op) {
     uint64_t size = 2;
     pc[0] = vMakeSimdHead(id, op.xn, size);
-    pc[1] = op.count << 48 | op.xd << 18 | op.xm;
+    pc[1] = op.count << 48 | (op.brc_mode & 3) << 40 | op.xd << 18 | op.xm;
     return size;
   }
 };

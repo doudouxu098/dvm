@@ -609,6 +609,11 @@ void DumpBinary(const DumpInfo &dump_info, std::ostringstream &oss) {
   oss << op.count;
   oss << " " << reinterpret_cast<void *>(op.xd) << ", " << reinterpret_cast<void *>(op.xn);
   oss << ", " << reinterpret_cast<void *>(op.xm);
+  if (op.brc_mode == vBinary::kBrcLhs) {
+    oss << " // brc_lhs";
+  } else if (op.brc_mode == vBinary::kBrcRhs) {
+    oss << " // brc_rhs";
+  }
 }
 
 void DumpAxpy(const DumpInfo &dump_info, std::ostringstream &oss) {

@@ -187,9 +187,25 @@ __simt_vf__ inline void GatherLoadSimtPad(__ubuf__ T *dst, __gm__ T *src, __gm__
   }
 }
 
-#define DECLARE_BINARY(builtin)                                                                                        \
+template <typename T>
+__simd_callee__ __aicore_inline__ void LoadBroadcastScalar(RegTensor<T> &vreg, __ubuf__ T *src) {
+  if constexpr (sizeof(T) == 8) {
+    __ubuf__ int32_t *src_b32 = (__ubuf__ int32_t *)(src);
+    vlds((RegTensor<int32_t> &)vreg.reg[0], src_b32, 0, BRC_B32);
+    vlds((RegTensor<int32_t> &)vreg.reg[1], src_b32, 1, BRC_B32);
+  } else if constexpr (sizeof(T) == 4) {
+    vlds(vreg, src, 0, BRC_B32);
+  } else if constexpr (sizeof(T) == 2) {
+    vlds(vreg, src, 0, BRC_B16);
+  } else {
+    vlds(vreg, src, 0, BRC_B8);
+  }
+}
+
+#define DECLARE_BINARY_IMPL(builtin, ALLOW_BRC_LHS)                                                                    \
   template <typename T>                                                                                                \
-  __aicore_inline__ void builtin##_count(__ubuf__ T *dst, __ubuf__ T *src0, __ubuf__ T *src1, uint32_t count) {        \
+  __aicore_inline__ void builtin##_count(__ubuf__ T *dst, __ubuf__ T *src0, __ubuf__ T *src1, uint32_t count,          \
+                                         uint64_t brc_mode = vBinary::kBrcNone) {                                      \
     __VEC_SCOPE__ {                                                                                                    \
       RegTensor<T> vreg0;                                                                                              \
       RegTensor<T> vreg1;                                                                                              \
@@ -198,22 +214,60 @@ __simt_vf__ inline void GatherLoadSimtPad(__ubuf__ T *dst, __gm__ T *src, __gm__
       uint32_t sregLower = BlockNum(T);                                                                                \
       uint16_t repeat = CeilDiv(count, sregLower);                                                                     \
       constexpr auto distValue = std::integral_constant<DistVST, DistSTValue<T>()>();                                  \
-      for (uint16_t i = 0; i < repeat; ++i) {                                                                          \
-        stPreg = UpdateMask<T>(count);                                                                                 \
-        if constexpr (sizeof(T) == 8) {                                                                                \
-          vlds((vector_2xvl_s64 &)vreg0, src0, i * sregLower);                                                         \
-          vlds((vector_2xvl_s64 &)vreg1, src1, i * sregLower);                                                         \
-          builtin((vector_2xvl_s64 &)vreg2, (vector_2xvl_s64 &)vreg0, (vector_2xvl_s64 &)vreg1, stPreg, MODE_ZEROING); \
-          vsts((vector_2xvl_s64 &)vreg2, dst, i * sregLower, stPreg);                                                  \
-        } else {                                                                                                       \
-          vlds(vreg0, src0, i * sregLower, NORM);                                                                      \
-          vlds(vreg1, src1, i * sregLower, NORM);                                                                      \
-          builtin(vreg2, vreg0, vreg1, stPreg, MODE_ZEROING);                                                          \
-          vsts(vreg2, dst, i * sregLower, distValue, stPreg);                                                          \
+      if (likely(brc_mode == vBinary::kBrcNone)) {                                                                     \
+        for (uint16_t i = 0; i < repeat; ++i) {                                                                        \
+          stPreg = UpdateMask<T>(count);                                                                               \
+          if constexpr (sizeof(T) == 8) {                                                                              \
+            vlds((vector_2xvl_s64 &)vreg0, src0, i * sregLower);                                                       \
+            vlds((vector_2xvl_s64 &)vreg1, src1, i * sregLower);                                                       \
+            builtin((vector_2xvl_s64 &)vreg2, (vector_2xvl_s64 &)vreg0, (vector_2xvl_s64 &)vreg1, stPreg,              \
+                    MODE_ZEROING);                                                                                     \
+            vsts((vector_2xvl_s64 &)vreg2, dst, i * sregLower, stPreg);                                                \
+          } else {                                                                                                     \
+            vlds(vreg0, src0, i * sregLower, NORM);                                                                    \
+            vlds(vreg1, src1, i * sregLower, NORM);                                                                    \
+            builtin(vreg2, vreg0, vreg1, stPreg, MODE_ZEROING);                                                        \
+            vsts(vreg2, dst, i * sregLower, distValue, stPreg);                                                        \
+          }                                                                                                            \
+        }                                                                                                              \
+      } else if (!ALLOW_BRC_LHS || brc_mode == vBinary::kBrcRhs) {                                                     \
+        LoadBroadcastScalar(vreg1, src1);                                                                              \
+        for (uint16_t i = 0; i < repeat; ++i) {                                                                        \
+          stPreg = UpdateMask<T>(count);                                                                               \
+          if constexpr (sizeof(T) == 8) {                                                                              \
+            vlds((vector_2xvl_s64 &)vreg0, src0, i * sregLower);                                                       \
+            builtin((vector_2xvl_s64 &)vreg2, (vector_2xvl_s64 &)vreg0, (vector_2xvl_s64 &)vreg1, stPreg,              \
+                    MODE_ZEROING);                                                                                     \
+            vsts((vector_2xvl_s64 &)vreg2, dst, i * sregLower, stPreg);                                                \
+          } else {                                                                                                     \
+            vlds(vreg0, src0, i * sregLower, NORM);                                                                    \
+            builtin(vreg2, vreg0, vreg1, stPreg, MODE_ZEROING);                                                        \
+            vsts(vreg2, dst, i * sregLower, distValue, stPreg);                                                        \
+          }                                                                                                            \
+        }                                                                                                              \
+      } else {                                                                                                         \
+        if constexpr (ALLOW_BRC_LHS) {                                                                                 \
+          LoadBroadcastScalar(vreg0, src0);                                                                            \
+          for (uint16_t i = 0; i < repeat; ++i) {                                                                      \
+            stPreg = UpdateMask<T>(count);                                                                             \
+            if constexpr (sizeof(T) == 8) {                                                                            \
+              vlds((vector_2xvl_s64 &)vreg1, src1, i * sregLower);                                                     \
+              builtin((vector_2xvl_s64 &)vreg2, (vector_2xvl_s64 &)vreg0, (vector_2xvl_s64 &)vreg1, stPreg,            \
+                      MODE_ZEROING);                                                                                   \
+              vsts((vector_2xvl_s64 &)vreg2, dst, i * sregLower, stPreg);                                              \
+            } else {                                                                                                   \
+              vlds(vreg1, src1, i * sregLower, NORM);                                                                  \
+              builtin(vreg2, vreg0, vreg1, stPreg, MODE_ZEROING);                                                      \
+              vsts(vreg2, dst, i * sregLower, distValue, stPreg);                                                      \
+            }                                                                                                          \
+          }                                                                                                            \
         }                                                                                                              \
       }                                                                                                                \
     }                                                                                                                  \
   }
+
+#define DECLARE_BINARY(builtin) DECLARE_BINARY_IMPL(builtin, false)
+#define DECLARE_BINARY_NONCOMM(builtin) DECLARE_BINARY_IMPL(builtin, true)
 
 #define DECLARE_BINARY_MASK(builtin)                                                                          \
   template <typename T>                                                                                       \
@@ -355,9 +409,9 @@ __aicore_inline__ void Fma(bcodeptr_t pc, uint64_t head) {
 }
 
 DECLARE_BINARY(vadd)
-DECLARE_BINARY(vsub)
+DECLARE_BINARY_NONCOMM(vsub)
 DECLARE_BINARY(vmul)
-DECLARE_BINARY(vdiv)
+DECLARE_BINARY_NONCOMM(vdiv)
 DECLARE_BINARY(vmax)
 DECLARE_BINARY(vmin)
 DECLARE_BINARY(vand)
@@ -401,7 +455,7 @@ __simd_callee__ __aicore_inline__ void HpDiv(T &dst, T &src0, T &src1, vector_bo
   dst.reg[0] = dstReg.reg[0];
 }
 
-DECLARE_BINARY(HpDiv)
+DECLARE_BINARY_NONCOMM(HpDiv)
 DECLARE_BINARYS_EXT(HpDiv)
 
 template <typename DST_TYPE, typename SRC_TYPE, RoundMode R = RoundMode::CAST_ROUND>
@@ -504,14 +558,14 @@ __aicore_inline__ void VectorDupCount(__ubuf__ T *dst, T scalar, uint32_t count)
     builtin##_count(xd, xn, op.count);              \
   } while (0)
 
-#define BINARY(pc, builtin, head, tile, VTYPE)      \
-  do {                                              \
-    vBinary op;                                     \
-    vBinary::Decode(pc, head, op);                  \
-    __ubuf__ VTYPE *xm = (__ubuf__ VTYPE *)(op.xm); \
-    __ubuf__ VTYPE *xd = (__ubuf__ VTYPE *)(op.xd); \
-    __ubuf__ VTYPE *xn = (__ubuf__ VTYPE *)(op.xn); \
-    builtin##_count(xd, xn, xm, op.count);          \
+#define BINARY(pc, builtin, head, tile, VTYPE)           \
+  do {                                                   \
+    vBinary op;                                          \
+    vBinary::Decode(pc, head, op);                       \
+    __ubuf__ VTYPE *xm = (__ubuf__ VTYPE *)(op.xm);      \
+    __ubuf__ VTYPE *xd = (__ubuf__ VTYPE *)(op.xd);      \
+    __ubuf__ VTYPE *xn = (__ubuf__ VTYPE *)(op.xn);      \
+    builtin##_count(xd, xn, xm, op.count, op.brc_mode);  \
   } while (0)
 
 template <typename DST_TYPE, typename SRC_TYPE, RoundMode R = RoundMode::CAST_ROUND>
