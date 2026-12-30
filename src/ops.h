@@ -1045,12 +1045,15 @@ class BinaryOp : public NDObject {
   int GetOpType() const { return op_type_; }
   uint8_t GetBrcMode() const { return brc_mode_; }
   void SetBrcMode(uint8_t mode) { brc_mode_ = mode; }
+  bool GetBrcRowLhs() const { return brc_row_lhs_; }
+  void SetBrcRowLhs(bool lhs) { brc_row_lhs_ = lhs; }
 
   static void ShapeProp(NDObject *op, int64_t &sym_dim_next);
 
  protected:
   int op_type_;
   uint8_t brc_mode_{vBinary::kBrcNone};
+  bool brc_row_lhs_{false};
   _BinaryNormalizer norm_;
 };
 

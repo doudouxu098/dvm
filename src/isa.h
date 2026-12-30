@@ -517,26 +517,31 @@ struct vBinaryS {
 };
 
 struct vBinary {
-  enum BrcMode : uint64_t { kBrcNone = 0, kBrcLhs = 1, kBrcRhs = 2 };
+  enum BrcMode : uint64_t { kBrcNone = 0, kBrcLhs = 1, kBrcRhs = 2, kBrcRowRhs = 3 };
   uint64_t xd;
   uint64_t xn;
   uint64_t xm;
   uint64_t count;
   uint64_t brc_mode{kBrcNone};
+  uint64_t brc_row{0};
   // pc[0]: xn(18)
-  // pc[1]: count(16) << 48 | brc_mode(2) << 40 | xd(18) << 18 | xm(18)
+  // pc[1]: count(16) << 48 | brc_row_blk(6) << 42 | brc_mode(2) << 40 | xd(18) << 18 | xm(18)
+  //   when brc_mode == kBrcRowRhs: brc_row = brc_row_blk ? (brc_row_blk << 4) : 1024
   __aicore_inline__ void Decode(bcodeptr_t pc, uint64_t head, vBinary &op) {
     op.xn = (head >> V_HEAD_EXT_OFFSET) & V_X_MASK;
     uint64_t data = pc[1];
     op.xm = data & V_X_MASK;
     op.xd = (data >> 18) & V_X_MASK;
     op.brc_mode = (data >> 40) & 3;
+    uint64_t row_blk = (data >> 42) & 0x3f;
+    op.brc_row = (op.brc_mode == kBrcRowRhs) ? (row_blk ? (row_blk << 4) : 1024) : 0;
     op.count = data >> 48;
   }
   __aicore_inline__ uint64_t Encode(bcodeptr_t pc, uint64_t id, const vBinary &op) {
     uint64_t size = 2;
+    uint64_t row_blk = (op.brc_mode == kBrcRowRhs) ? ((op.brc_row >> 4) & 0x3f) : 0;
     pc[0] = vMakeSimdHead(id, op.xn, size);
-    pc[1] = op.count << 48 | (op.brc_mode & 3) << 40 | op.xd << 18 | op.xm;
+    pc[1] = op.count << 48 | row_blk << 42 | (op.brc_mode & 3) << 40 | op.xd << 18 | op.xm;
     return size;
   }
 };
@@ -2031,6 +2036,7 @@ struct vStoreAG {
 #define V_CUBE_FLAG_PIPELINE (1ul << 19)
 #define V_CUBE_FLAG_INPUT_A_NZ (1ul << 20)
 #define V_CUBE_FLAG_INPUT_B_NZ (1ul << 21)
+#define V_CUBE_FLAG_HF32 (1ul << 22)
 #define V_CUBE_FLAG_DTYPE_OFFSET 30  // [30, 31]
 
 #define V_CUBE_SWIZ_VISIT_nZ 0
@@ -2047,7 +2053,7 @@ struct vStoreAG {
 #define V_CUBE_BCAST_C1_BITS 24
 
 struct vCubeOp {
-  enum { FP16, BF16 };
+  enum { FP16, BF16, FP32 };
   union {
     uint64_t gm_c;
     uint64_t ub_c;

@@ -167,6 +167,17 @@ class VectorKernel : public VKernel {
     }
     shard_ = &sp;
   }
+  struct RowBroadcastFoldGuard {
+    struct Entry {
+      BinaryOp *consumer;
+      NDObject **slot;
+      NDObject *orig_brc;
+    };
+    std::vector<Entry> saved;
+    explicit RowBroadcastFoldGuard(VectorKernel &k);
+    ~RowBroadcastFoldGuard();
+  };
+
   void ClearShard() { shard_ = nullptr; }
 
   int MaxType() const { return max_type_; }
@@ -234,6 +245,7 @@ class VectorKernel : public VKernel {
   CommOp *comm_op_{nullptr};
 
   int64_t tile_num_{0};
+  int64_t tile_size_cap_{0};
   int64_t tile_size_;  // shape size of object tile size
   int64_t align_space_;  // space of align depth [0, lead_depth-1]
   TileInfo tile_info_;

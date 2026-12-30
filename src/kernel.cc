@@ -716,6 +716,8 @@ class CodeGenHelper {
       op->tail_insn_ = op->insn_ = code_ptr;
       if (auto ndd = op->Ndd()) {
         ndd->UpdateStride(lead_align);
+      } else if (op->obj_id_ == kBinary && static_cast<BinaryOp *>(op)->GetBrcRowLhs()) {
+        const_cast<NDSpaceData *>(op->nd_.data)->UpdateStride(lead_align);
       }
       code_ptr += op->Emit(kernel_);
       SyncThread(op);
@@ -847,7 +849,9 @@ class CodeGenHelper {
 
       auto is_eligible_binary = [](NDObject *op) -> bool {
         if (op->obj_id_ != kBinary) return false;
-        auto op_type = static_cast<BinaryOp *>(op)->GetOpType();
+        auto *bin = static_cast<BinaryOp *>(op);
+        if (bin->GetBrcMode() != vBinary::kBrcNone) return false;
+        auto op_type = bin->GetOpType();
         return op_type != BinaryOp::kAxpy && op_type >= kAdd;
       };
       auto is_cand = [&cand, n](NDObject *in) -> bool {
@@ -1097,6 +1101,8 @@ class CodeGenHelper {
       }
       if (auto ndd = op->Ndd()) {
         ndd->UpdateStride(lead_align);
+      } else if (op->obj_id_ == kBinary && static_cast<BinaryOp *>(op)->GetBrcRowLhs()) {
+        const_cast<NDSpaceData *>(op->nd_.data)->UpdateStride(lead_align);
       }
       op->tail_insn_ = op->insn_ = code_ptr;
       switch (op->CgTmpl()) {
@@ -1937,9 +1943,114 @@ void VectorKernel::AlignSimd(int64_t tile_size_limit) {
   tile_size_ = RoundUp(lead_dim, simd_width) * tile_outer;
 }
 
+VectorKernel::RowBroadcastFoldGuard::RowBroadcastFoldGuard(VectorKernel &k) {
+#ifndef DVM_ARCH_GPU
+  if (g_system.Arch() != AiCoreArch::kAiCore_C310 || !(k.tile_info_.flags & ObjectMeta::kBroadcast)) {
+    return;
+  }
+  auto &objects = k.objects_;
+  const size_t n = objects.size();
+  std::vector<int8_t> cand(n, 0);
+  bool has_cand = false;
+  auto is_cand = [&cand, n](NDObject *in) -> bool {
+    auto idx = static_cast<size_t>(in->index_);
+    return idx < n && cand[idx] > 0;
+  };
+  auto is_row_brc = [](NDObject *op) -> bool {
+    if (op->lhs_ == nullptr || op->nd_.size() < 2 || op->lhs_->nd_.size() != op->nd_.size()) return false;
+    int64_t row_len = op->nd_[0];
+    if (op->lhs_->nd_[0] != 1 || row_len < 16 || row_len > 1024 || (row_len % 16) != 0) return false;
+    if (ITEM_SIZE[op->type_id_] < 2 && (row_len % 32) != 0) return false;
+    if (op->lhs_->nd_[1] != op->nd_[1]) return false;
+    for (size_t d = 2; d < op->nd_.size(); ++d) {
+      if (op->nd_[d] != 1 || op->lhs_->nd_[d] != 1) return false;
+    }
+    return true;
+  };
+  struct Pending {
+    BinaryOp *consumer;
+    NDObject **slot;
+    NDObject *orig_brc;
+    bool is_lhs;
+  };
+  std::vector<Pending> pending;
+  for (auto op : objects) {
+    if (op->obj_id_ == kBroadcastTo) {
+      if (has_cand && op->lhs_ != nullptr && is_cand(op->lhs_)) {
+        cand[op->lhs_->index_] = -1;
+      }
+      if (is_row_brc(op)) {
+        cand[op->index_] = 1;
+        has_cand = true;
+      }
+      continue;
+    }
+    if (!has_cand) continue;
+    if (op->IsStore()) {
+      if (op->lhs_ != nullptr && is_cand(op->lhs_)) cand[op->lhs_->index_] = -1;
+      continue;
+    }
+    if (op->obj_id_ == kBinary) {
+      auto *bin = static_cast<BinaryOp *>(op);
+      int ot = bin->GetOpType();
+      bool lc = is_cand(op->lhs_);
+      bool rc = is_cand(op->rhs_);
+      if (lc || rc) {
+        bool allow_comm = (ot == kAdd || ot == kMul);
+        bool allow_rhs = (allow_comm || ot == kSub);
+        if (op->lhs_ == op->rhs_ || !allow_rhs) {
+          if (lc) cand[op->lhs_->index_] = -1;
+          if (rc) cand[op->rhs_->index_] = -1;
+        } else if (lc && rc) {
+          cand[op->lhs_->index_] = -1;
+          cand[op->rhs_->index_] = 2;
+          pending.push_back({bin, &op->rhs_, op->rhs_, false});
+        } else if (lc) {
+          if (allow_comm) {
+            cand[op->lhs_->index_] = 2;
+            pending.push_back({bin, &op->lhs_, op->lhs_, true});
+          } else {
+            cand[op->lhs_->index_] = -1;
+          }
+        } else {
+          cand[op->rhs_->index_] = 2;
+          pending.push_back({bin, &op->rhs_, op->rhs_, false});
+        }
+      }
+    } else {
+      op->ForInput([&cand, &is_cand](NDObject *in) {
+        if (is_cand(in)) cand[in->index_] = -1;
+      });
+    }
+  }
+  for (auto &p : pending) {
+    auto brc_idx = static_cast<size_t>(p.orig_brc->index_);
+    if (brc_idx < n && cand[brc_idx] == 2) {
+      *(p.slot) = p.orig_brc->lhs_;
+      p.consumer->SetBrcMode(vBinary::kBrcRowRhs);
+      p.consumer->SetBrcRowLhs(p.is_lhs);
+      saved.push_back({p.consumer, p.slot, p.orig_brc});
+    }
+  }
+#else
+  (void)k;
+#endif
+}
+
+VectorKernel::RowBroadcastFoldGuard::~RowBroadcastFoldGuard() {
+  for (auto &e : saved) {
+    *(e.slot) = e.orig_brc;
+    e.consumer->SetBrcMode(vBinary::kBrcNone);
+    e.consumer->SetBrcRowLhs(false);
+  }
+}
+
 uint8_t *VectorKernel::DoCodeGen(uint64_t core_limit, uint8_t *code_ptr, uint64_t code_reserve) {
   int64_t live_peak = Analyze();
   int64_t tile_size_limit = TileSizeLimit(live_peak);
+  if (tile_size_cap_ > 0 && tile_size_limit > tile_size_cap_) {
+    tile_size_limit = tile_size_cap_;
+  }
   TileUpdate update;
   ShapeTiling(tile_size_limit, core_limit, update);
   ApplyTiling(update);
@@ -2021,8 +2132,12 @@ void VectorKernel::Dump(std::ostringstream &oss, const std::string &indent, bool
 #define OP_LIVE_S(op) (op->xbuf_ == 2)
 
 static inline bool RhsInplaceCheck(NDObject *obj) {
-  if (obj->obj_id_ == kBinary && static_cast<BinaryOp *>(obj)->GetBrcMode() == vBinary::kBrcRhs) {
-    return false;
+  if (obj->obj_id_ == kBinary) {
+    auto *bin = static_cast<BinaryOp *>(obj);
+    auto mode = bin->GetBrcMode();
+    if (mode == vBinary::kBrcRhs || (mode == vBinary::kBrcRowRhs && !bin->GetBrcRowLhs())) {
+      return false;
+    }
   }
   return obj->MetaFlags() & ObjectMeta::kRhsReuse;
 }
@@ -2031,8 +2146,12 @@ static inline bool LhsInplaceCheck(NDObject *obj) {
   if (obj->obj_id_ == kCast) {
     return (obj->type_id_ <= obj->lhs_->type_id_);
   }
-  if (obj->obj_id_ == kBinary && static_cast<BinaryOp *>(obj)->GetBrcMode() == vBinary::kBrcLhs) {
-    return false;
+  if (obj->obj_id_ == kBinary) {
+    auto *bin = static_cast<BinaryOp *>(obj);
+    auto mode = bin->GetBrcMode();
+    if (mode == vBinary::kBrcLhs || (mode == vBinary::kBrcRowRhs && bin->GetBrcRowLhs())) {
+      return false;
+    }
   }
   return obj->MetaFlags() & ObjectMeta::kLhsReuse;
 }
@@ -2246,7 +2365,8 @@ int64_t VectorKernel::TileSizeLimit(int64_t live_peak) {
   }
   const int64_t xbuf_mem_size = local_mem_size_ - ReserveCodeSize();
   int64_t init_size_limit = xbuf_mem_size / peak_size;
-  if (tile_size_ < init_size_limit * static_cast<int64_t>(g_system.CoreNum())) {
+  const int64_t eff_cores = shard_ ? 2 : static_cast<int64_t>(g_system.CoreNum());
+  if (tile_size_ < init_size_limit * eff_cores) {
     return init_size_limit;
   }
   auto lead_pointwise = [](const DimArray &dims, int depth) -> bool {

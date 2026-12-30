@@ -613,6 +613,8 @@ void DumpBinary(const DumpInfo &dump_info, std::ostringstream &oss) {
     oss << " // brc_lhs";
   } else if (op.brc_mode == vBinary::kBrcRhs) {
     oss << " // brc_rhs";
+  } else if (op.brc_mode == vBinary::kBrcRowRhs) {
+    oss << " // brc_row_rhs(" << op.brc_row << ")";
   }
 }
 
@@ -1414,7 +1416,9 @@ class DisAssembler {
   }
 
   void DasCubeBody(vCubeOp *op, const std::string &indent) {
-    oss << indent << "MatMul." << op->m_real << "x" << op->k_real << "x" << op->n_real << " "
+    uint64_t dt = op->flags >> V_CUBE_FLAG_DTYPE_OFFSET;
+    const char *dt_str = dt == vCubeOp::FP16 ? "fp16" : (dt == vCubeOp::BF16 ? "bf16" : ((op->flags & V_CUBE_FLAG_HF32) ? "hf32" : "fp32"));
+    oss << indent << "MatMul." << dt_str << "." << op->m_real << "x" << op->k_real << "x" << op->n_real << " "
         << reinterpret_cast<void *>(op->gm_c) << " " << reinterpret_cast<void *>(op->gm_a) << " "
         << reinterpret_cast<void *>(op->gm_b);
     oss << "// align(" << op->m_align << "," << op->k_align << "," << op->n_align << "), loop(" << op->m_loop << ","

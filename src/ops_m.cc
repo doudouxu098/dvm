@@ -73,6 +73,11 @@ class TileHelper {
   TileHelper(const CubeOp *mm, const vCubeOp *op) : mm_(mm), op_(op) {
     auto bias_size = mm->bias_ ? g_system.BtSize() : 0;
     l0c_max_ = g_system.L0CSize() / sizeof(float);
+    if (mm->output_ && mm->output_->CheckFlag(OBJ_FLAG_STAGE_IO) &&
+        g_system.GetCubeStoreType() == kCubeStoreUB && mm->lhs_->type_id_ == kFloat32) {
+      // Keep direct-UB FP32 staging <= 64KB per AIV (128KB total) to preserve Vector UB headroom.
+      l0c_max_ = std::min<uint64_t>(l0c_max_, 32768);
+    }
     l1_max_ = (g_system.L1Size() / 2 - bias_size) / ITEM_SIZE[mm->lhs_->type_id_];
     core_num_ = g_system.CoreNum(CoreType::kAIC);
     round_m_ = RoundUp<uint32_t>(mm->m_real_, CubeOp::BLOCK_SIZE);
@@ -681,9 +686,21 @@ void CubeOp::CodeGen(vCubeOp *op, CubeTuner *tuner) {
     op->flags |= V_CUBE_FLAG_BIAS_FP32 * (bias_->type_id_ == kFloat32);
     op->gm_bias = static_cast<NDAccess *>(bias_)->addr_.data;
   }
-  ASSERT(lhs_->type_id_ == dvm::kFloat16 || lhs_->type_id_ == dvm::kBFloat16);
-  uint64_t dtype = lhs_->type_id_ == dvm::kFloat16 ? vCubeOp::FP16 : vCubeOp::BF16;
+  ASSERT(lhs_->type_id_ == dvm::kFloat16 || lhs_->type_id_ == dvm::kBFloat16 ||
+         (g_system.Arch() == kAiCore_C310 && lhs_->type_id_ == dvm::kFloat32));
+  uint64_t dtype = lhs_->type_id_ == dvm::kFloat16
+                       ? vCubeOp::FP16
+                       : (lhs_->type_id_ == dvm::kBFloat16 ? vCubeOp::BF16 : vCubeOp::FP32);
   op->flags |= dtype << V_CUBE_FLAG_DTYPE_OFFSET;
+  if (lhs_->type_id_ == dvm::kFloat32) {
+    static int enable_hf32 = []() {
+      const char *env = getenv("DVM_CUBE_HF32");
+      return env != nullptr ? std::stoi(env) : 1;
+    }();
+    if (enable_hf32) {
+      op->flags |= V_CUBE_FLAG_HF32;
+    }
+  }
   if (tuner) {
     tuner->GenTile(this, op);
   } else {

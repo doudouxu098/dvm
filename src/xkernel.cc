@@ -281,7 +281,9 @@ MixKernelBase::GenOut MixKernelBase::DoCodeGen(uint8_t *code_ptr, uint64_t core_
     cube_code->gm_c = reinterpret_cast<uint64_t>(comm->comm_->GetPeerMemPtr(comm->comm_->GetRankId()));
     code_.BindOpFast(sload_->addr_, cube_op_->output_->addr_);
   } else if (cube_op_->output_->CheckFlag(OBJ_FLAG_STAGE_IO)) {
-    CubeStoreType sync_type = (cube_code->flags & V_CUBE_FLAG_OUT_FP32) ? kCubeStoreGM : g_system.GetCubeStoreType();
+    bool force_gm = cube_op_->atomic_add_ ||
+                    ((cube_code->flags & V_CUBE_FLAG_OUT_FP32) && cube_op_->lhs_->type_id_ != kFloat32);
+    CubeStoreType sync_type = force_gm ? kCubeStoreGM : g_system.GetCubeStoreType();
     if (sync_type == kCubeStoreUB) {
       static_cast<NDLoad *>(sload_)->flags_ |= OBJ_FLAG_LOAD_FROM_CC;
       cube_code->flags |= V_CUBE_FLAG_STORE_UB;
@@ -314,23 +316,73 @@ MixKernelBase::GenOut MixKernelBase::DoCodeGen(uint8_t *code_ptr, uint64_t core_
   shard.stride[1] = cube_op_->n_real_ * cube_op_->m_real_;
   post_fusion_->Shard(shard);
   post_fusion_->PrepareTiling();
+  VectorKernel::RowBroadcastFoldGuard row_brc_guard(*post_fusion_);
   MixVisitCoder visit;
   post_fusion_->AddVisitor(&visit);
   size_t post_reserve = code_reserve - CubeKernel::ReserveCodeSize();
   const uint64_t ub_end = post_fusion_->local_mem_size_;
+  post_fusion_->tile_size_cap_ = 0;
   if (cube_code->flags & V_CUBE_FLAG_STORE_UB) {
     uint64_t ub_budget = cube_op_->BaseSize() / 2;
+    auto fallback_to_gm = [&]() {
+      post_fusion_->local_mem_size_ = ub_end;
+      post_fusion_->tile_size_cap_ = 0;
+      static_cast<NDLoad *>(sload_)->flags_ &= ~OBJ_FLAG_LOAD_FROM_CC;
+      cube_code->flags &= ~V_CUBE_FLAG_STORE_UB;
+      cube_op_->pingpong_store_ = true;
+      static_cast<NDLoad *>(sload_)->flags_ |= OBJ_FLAG_LOAD_PINGPONG;
+      cube_code->flags |= V_CUBE_FLAG_PINGPONG_STORE;
+      code_.BindWorkspace(cube_op_->output_->addr_, ws_size);
+      code_.BindWorkspace(sload_->addr_, ws_size);
+      ws_size += cube_op_->PostFusionWorkSpace();
+    };
     // Reserve the larger Vector's staging, including FixPipe's 16-row padding.
     while (true) {
+      if (ub_budget >= ub_end) {
+        fallback_to_gm();
+        break;
+      }
       post_fusion_->local_mem_size_ = ub_end - ub_budget;
       VectorKernel::TileUpdate update;
-      post_fusion_->ShapeTiling(post_fusion_->AnalyzeTileSizeLimit(), 2, update);
+      auto size_limit = post_fusion_->AnalyzeTileSizeLimit();
+      post_fusion_->ShapeTiling(size_limit, 2, update);
       auto tile_num = static_cast<uint64_t>(update.tile_num);
       auto subtile0 = (tile_num + 1) / 2;
-      auto split_m = CeilDiv<uint64_t>(cube_op_->m0_, tile_num) * subtile0;
+      auto subtile1 = tile_num - subtile0;
+      auto tile_m = CeilDiv<uint64_t>(cube_op_->m0_, tile_num);
+      auto split_m = tile_m * subtile0;
+      int64_t aligned_cap = 0;
+      if (subtile1 > 0 && (split_m % CubeOp::BLOCK_SIZE != 0)) {
+        // C310 copy_matrix_cc_to_ub requires the second AIV's L0C source offset (split_m)
+        // to be 16-row fractal aligned (1024B). Tighten tile_m to the largest valid aligned divisor.
+        uint64_t chosen_m = 0;
+        for (uint64_t cand_m = tile_m; cand_m >= 1; --cand_m) {
+          uint64_t tn = CeilDiv<uint64_t>(cube_op_->m0_, cand_m);
+          uint64_t s0 = (tn + 1) / 2;
+          uint64_t s1 = tn - s0;
+          uint64_t sm = CeilDiv<uint64_t>(cube_op_->m0_, tn) * s0;
+          if (s1 == 0 || (sm % CubeOp::BLOCK_SIZE == 0)) {
+            chosen_m = cand_m;
+            tile_num = tn;
+            subtile0 = s0;
+            split_m = sm;
+            break;
+          }
+        }
+        if (chosen_m == 0) {
+          fallback_to_gm();
+          break;
+        }
+        aligned_cap = static_cast<int64_t>(chosen_m * cube_op_->n0_);
+      }
       auto aiv_m = RoundUp<uint64_t>(split_m, CubeOp::BLOCK_SIZE);
       auto required = aiv_m * cube_op_->n0_ * ITEM_SIZE[cube_op_->type_id_];
+      if (required >= ub_end) {
+        fallback_to_gm();
+        break;
+      }
       if (required <= ub_budget) {
+        post_fusion_->tile_size_cap_ = aligned_cap;
         visit.ub_base_ = ub_end - required;
         break;
       }
@@ -1590,6 +1642,7 @@ class EagerVector : public VectorKernel {
     max_type_ = dom->type_id_;
     min_type_ = dom->type_id_;
     mm_ = nullptr;
+    cube_sload_ = nullptr;
     objects_.clear();
     code_.Clear();
     load_num_ = 0;
@@ -1622,7 +1675,61 @@ class EagerVector : public VectorKernel {
     mm_ = mm;
   }
 
-  vCubeOp *CodeGenMix(CubeOp *mm, CubeTuner *tuner) {
+  uint64_t PlanCubeStoreUB(CubeOp *mm, VectorKernel *vec, MixVisitCoder &visit) {
+    const uint64_t ub_end = vec->local_mem_size_;
+    uint64_t ub_budget = mm->BaseSize() / 2;
+    while (true) {
+      if (ub_budget >= ub_end) {
+        return 0;
+      }
+      vec->local_mem_size_ = ub_end - ub_budget;
+      VectorKernel::TileUpdate update;
+      auto size_limit = vec->AnalyzeTileSizeLimit();
+      vec->ShapeTiling(size_limit, 2, update);
+      auto tile_num = static_cast<uint64_t>(update.tile_num);
+      auto subtile0 = (tile_num + 1) / 2;
+      auto subtile1 = tile_num - subtile0;
+      auto tile_m = CeilDiv<uint64_t>(mm->m0_, tile_num);
+      auto split_m = tile_m * subtile0;
+      int64_t aligned_cap = 0;
+      if (subtile1 > 0 && (split_m % CubeOp::BLOCK_SIZE != 0)) {
+        // C310 copy_matrix_cc_to_ub requires the second AIV's L0C source offset (split_m)
+        // to be 16-row fractal aligned (1024B). Tighten tile_m to the largest valid aligned divisor.
+        uint64_t chosen_m = 0;
+        for (uint64_t cand_m = tile_m; cand_m >= 1; --cand_m) {
+          uint64_t tn = CeilDiv<uint64_t>(mm->m0_, cand_m);
+          uint64_t s0 = (tn + 1) / 2;
+          uint64_t s1 = tn - s0;
+          uint64_t sm = CeilDiv<uint64_t>(mm->m0_, tn) * s0;
+          if (s1 == 0 || (sm % CubeOp::BLOCK_SIZE == 0)) {
+            chosen_m = cand_m;
+            tile_num = tn;
+            subtile0 = s0;
+            split_m = sm;
+            break;
+          }
+        }
+        if (chosen_m == 0) {
+          return 0;
+        }
+        aligned_cap = static_cast<int64_t>(chosen_m * mm->n0_);
+      }
+      auto aiv_m = RoundUp<uint64_t>(split_m, CubeOp::BLOCK_SIZE);
+      auto required = aiv_m * mm->n0_ * ITEM_SIZE[mm->type_id_];
+      if (required >= ub_end) {
+        return 0;
+      }
+      if (required <= ub_budget) {
+        vec->tile_size_cap_ = aligned_cap;
+        visit.ub_base_ = ub_end - required;
+        return required;
+      }
+      ub_budget = required;
+    }
+  }
+
+  template <typename FallbackFn>
+  vCubeOp *CodeGenMix(CubeOp *mm, CubeTuner *tuner, FallbackFn &&alloc_fallback_gm) {
     size_t head_reserve = code_.HeadSize() + sizeof(vCubeOp);
     size_t post_reserve = ReserveCodeSize();  // TODO: visit size
     code_.Alloc(head_reserve + post_reserve);
@@ -1642,7 +1749,14 @@ class EagerVector : public VectorKernel {
     if (tuner && tuner->Type() == kLazyTuner) {
       static_cast<LazyCubeTuner *>(tuner)->SetCurrent(&code_);
     }
+    const bool try_store_ub = cube_sload_ != nullptr;
+    if (try_store_ub) {
+      mm->output_->flags_ |= OBJ_FLAG_STAGE_IO;
+    }
     mm->CodeGen(cube_code, tuner);
+    if (try_store_ub) {
+      mm->output_->flags_ &= ~OBJ_FLAG_STAGE_IO;
+    }
     BuildDomain();
     ShardParam shard;
     shard.base = 0;
@@ -1656,13 +1770,49 @@ class EagerVector : public VectorKernel {
     shard.stride[1] = mm->n_real_ * mm->m_real_;
     Shard(shard);
     PrepareTiling();
+    VectorKernel::RowBroadcastFoldGuard row_brc_guard(*this);
     MixVisitCoder visit;
     AddVisitor(&visit);
+    const uint64_t ub_end = local_mem_size_;
+    tile_size_cap_ = 0;
+    bool use_store_ub = false;
+    if (try_store_ub) {
+      bool force_gm = mm->atomic_add_ ||
+                      ((cube_code->flags & V_CUBE_FLAG_OUT_FP32) && mm->lhs_->type_id_ != kFloat32);
+      if (!force_gm) {
+        cube_sload_->flags_ |= OBJ_FLAG_LOAD_FROM_CC;
+        if (PlanCubeStoreUB(mm, this, visit) > 0) {
+          cube_code->flags |= V_CUBE_FLAG_STORE_UB;
+          use_store_ub = true;
+        } else {
+          cube_sload_->flags_ &= ~OBJ_FLAG_LOAD_FROM_CC;
+          local_mem_size_ = ub_end;
+          tile_size_cap_ = 0;
+        }
+      }
+      if (!use_store_ub) {
+        alloc_fallback_gm();
+        cube_code->gm_c = reinterpret_cast<uint64_t>(mm->output_->addr_.gm);
+      }
+    }
     auto code_end = DoCodeGen(2, code_.data_ + head_reserve, post_reserve);
+    local_mem_size_ = ub_end;
+    tile_size_cap_ = 0;
+    if (use_store_ub) {
+      cube_sload_->flags_ &= ~OBJ_FLAG_LOAD_FROM_CC;
+    }
     ClearShard();
     uint64_t subtile0 = (tile_num_ + 1) / 2;
     uint64_t subtile1 = tile_num_ - subtile0;
-    cube_code->flags |= V_CUBE_FLAG_GROUP_SET;
+    if (use_store_ub) {
+      auto split_m = CeilDiv<uint64_t>(mm->m0_, static_cast<uint64_t>(tile_num_)) * subtile0;
+      if (split_m % CubeOp::BLOCK_SIZE) {
+        cube_code->flags |= V_CUBE_FLAG_DIS_UNITFLAG;
+      }
+      cube_code->ub_c = vCubeOp::UbInfoEncode(visit.ub_base_, subtile0, subtile1);
+    } else {
+      cube_code->flags |= V_CUBE_FLAG_GROUP_SET;
+    }
     code_.block_dim_ = mm->block_dim_;
     uint64_t entry = Code::GenEntryMix(&visit, shard.tile, shard.tail, shard.stride, subtile0, subtile1,
                                        reinterpret_cast<uint8_t *>(cube_code), code_end);
@@ -1719,6 +1869,7 @@ class EagerVector : public VectorKernel {
   uint64_t &GetWsReloc() { return block_align_; }
 
   CubeOp *mm_;
+  NDAccess *cube_sload_{nullptr};
   SchGenHelper *sch_gen_{nullptr};
 };
 
@@ -2567,7 +2718,31 @@ void _SplitKernel::BuildKernel(EagerVector *kernel, const EagerArea *area, WsAll
     SetArea(op, -1);
   });
   bool reuse_plan = false;
+  NDAccess *cube_sload = nullptr;
+  if (area->dom_->IsCube() && (area->pattern_ & EagerArea::kPatCubeVec) &&
+      g_system.GetCubeStoreType() == kCubeStoreUB) {
+    auto mm = static_cast<CubeOp *>(area->dom_);
+    if (!mm->atomic_add_ && !(mm->output_->flags_ & OBJ_FLAG_EAGER) && mm->output_->addr_.gm == nullptr &&
+        (mm->lhs_->type_id_ == kFloat32 || mm->output_->type_id_ != kFloat32)) {
+      int match_cnt = 0;
+      for (auto gen : ctx_->gen_) {
+        if (GetStore(gen) == mm->output_) {
+          cube_sload = gen;
+          ++match_cnt;
+        }
+      }
+      if (match_cnt == 1) {
+        mm->output_->flags_ |= OBJ_FLAG_STAGE_IO;
+      } else {
+        cube_sload = nullptr;
+      }
+    }
+  }
+  kernel->cube_sload_ = cube_sload;
   for (auto gen : ctx_->gen_) {
+    if (gen == cube_sload) {
+      continue;
+    }
     auto store = GetStore(gen);
     if (store->addr_.gm == nullptr) {
       bool inplaced = false;
@@ -2643,7 +2818,15 @@ void _SplitKernel::CodeGenR(const RelocEntry *relocs, size_t reloc_size, WsAlloc
       if (kernel->objects_.empty()) {
         kernel->CodeGenCube(mm, tuner);
       } else {
-        auto cube_code = kernel->CodeGenMix(mm, tuner);
+        auto alloc_fallback_gm = [this, kernel, mm, ws_alloc]() {
+          if (mm->output_->addr_.gm == nullptr) {
+            AllocWS(mm->output_, ws_alloc);
+          }
+          if (kernel->cube_sload_ != nullptr) {
+            kernel->cube_sload_->addr_.gm = mm->output_->addr_.gm;
+          }
+        };
+        auto cube_code = kernel->CodeGenMix(mm, tuner, alloc_fallback_gm);
         if (g_system.Arch() == kAiCore_C220) {
           uint64_t pos_size = sizeof(vMixGroupMsg) * mm->block_dim_;
           void *pos_mem;
@@ -2659,7 +2842,7 @@ void _SplitKernel::CodeGenR(const RelocEntry *relocs, size_t reloc_size, WsAlloc
           cube_code->gm_pos = 0;
         }
       }
-      if (auto output = mm->output_; !mm->atomic_add_ && !(output->flags_ & OBJ_FLAG_EAGER)) {
+      if (auto output = mm->output_; !mm->atomic_add_ && !(output->flags_ & OBJ_FLAG_EAGER) && output->addr_.gm != nullptr) {
         ctx_->Free(output->addr_.gm, GetStoreSize(output));
       }
     } else {
@@ -3151,7 +3334,31 @@ uint64_t SplitEagerLazy::AllocArea(const EagerArea *area, WsAllocator *ws_alloc)
     }
   }
   bool reuse_plan = false;
+  NDAccess *cube_sload = nullptr;
+  if (area->dom_->IsCube() && (area->pattern_ & EagerArea::kPatCubeVec) &&
+      g_system.GetCubeStoreType() == kCubeStoreUB && node_count <= 24) {
+    auto mm = static_cast<CubeOp *>(area->dom_);
+    if (!mm->atomic_add_ && !(mm->output_->flags_ & OBJ_FLAG_EAGER) && mm->output_->addr_.gm == nullptr &&
+        mm->m_real_ >= 2 * CubeOp::BLOCK_SIZE &&
+        (mm->lhs_->type_id_ == kFloat32 || mm->output_->type_id_ != kFloat32)) {
+      int match_cnt = 0;
+      for (auto gen : ctx_->gen_) {
+        if (GetStore(gen) == mm->output_) {
+          cube_sload = gen;
+          ++match_cnt;
+        }
+      }
+      if (match_cnt == 1) {
+        mm->output_->flags_ |= OBJ_FLAG_STAGE_IO;
+      } else {
+        cube_sload = nullptr;
+      }
+    }
+  }
   for (auto gen : ctx_->gen_) {
+    if (gen == cube_sload) {
+      continue;
+    }
     auto store = GetStore(gen);
     if (store->addr_.gm == nullptr) {
       bool inplaced = false;
@@ -3237,7 +3444,7 @@ void SplitEagerLazy::CodeGenR(const RelocEntry *relocs, size_t reloc_size, WsAll
       if (mm->bias_) {
         cube_gen(mm->bias_);
       }
-      if (auto output = mm->output_; !mm->atomic_add_ && !(output->flags_ & OBJ_FLAG_EAGER)) {
+      if (auto output = mm->output_; !mm->atomic_add_ && !(output->flags_ & OBJ_FLAG_EAGER) && output->addr_.gm != nullptr) {
         ctx_->Free(output->addr_.gm, GetStoreSize(output));
       }
       if (area->pattern_ & EagerArea::kPatCubeVec) {
@@ -3313,8 +3520,22 @@ void SplitEagerLazy::GenKernel(EagerVector *kernel) {
     if (kernel->objects_.empty()) {
       kernel->CodeGenCube(mm, g_system.lazy_tuner_);
     } else {
-      auto cube_code = kernel->CodeGenMix(mm, g_system.lazy_tuner_);
-      cube_code->gm_pos = reinterpret_cast<uint64_t>(ws_mem_);
+      if (mm->output_->CheckFlag(OBJ_FLAG_STAGE_IO) && g_system.GetCubeStoreType() == kCubeStoreUB) {
+        NDAccess *cube_sload = nullptr;
+        int match_cnt = 0;
+        for (size_t i = 0; i < kernel->load_num_; ++i) {
+          auto op = static_cast<NDAccess *>(kernel->static_ops_[i]);
+          if (GetStore(op) == mm->output_) {
+            cube_sload = op;
+            ++match_cnt;
+          }
+        }
+        if (match_cnt == 1) {
+          kernel->cube_sload_ = cube_sload;
+        }
+      }
+      auto cube_code = kernel->CodeGenMix(mm, g_system.lazy_tuner_, []() {});
+      cube_code->gm_pos = g_system.Arch() == kAiCore_C220 ? reinterpret_cast<uint64_t>(ws_mem_) : 0;
     }
   } else {
     if (uint64_t ws_size = kernel->EagerVector::CodeGenV(); ws_size > 0) {

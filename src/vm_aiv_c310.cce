@@ -188,24 +188,24 @@ __simt_vf__ inline void GatherLoadSimtPad(__ubuf__ T *dst, __gm__ T *src, __gm__
 }
 
 template <typename T>
-__simd_callee__ __aicore_inline__ void LoadBroadcastScalar(RegTensor<T> &vreg, __ubuf__ T *src) {
+__simd_callee__ __aicore_inline__ void LoadBroadcastScalar(RegTensor<T> &vreg, __ubuf__ T *src, uint32_t offset = 0) {
   if constexpr (sizeof(T) == 8) {
     __ubuf__ int32_t *src_b32 = (__ubuf__ int32_t *)(src);
-    vlds((RegTensor<int32_t> &)vreg.reg[0], src_b32, 0, BRC_B32);
-    vlds((RegTensor<int32_t> &)vreg.reg[1], src_b32, 1, BRC_B32);
+    vlds((RegTensor<int32_t> &)vreg.reg[0], src_b32, offset * 2, BRC_B32);
+    vlds((RegTensor<int32_t> &)vreg.reg[1], src_b32, offset * 2 + 1, BRC_B32);
   } else if constexpr (sizeof(T) == 4) {
-    vlds(vreg, src, 0, BRC_B32);
+    vlds(vreg, src, offset, BRC_B32);
   } else if constexpr (sizeof(T) == 2) {
-    vlds(vreg, src, 0, BRC_B16);
+    vlds(vreg, src, offset, BRC_B16);
   } else {
-    vlds(vreg, src, 0, BRC_B8);
+    vlds(vreg, src, offset, BRC_B8);
   }
 }
 
-#define DECLARE_BINARY_IMPL(builtin, ALLOW_BRC_LHS)                                                                    \
+#define DECLARE_BINARY_IMPL(builtin, ALLOW_BRC_LHS, ALLOW_BRC_ROW)                                                     \
   template <typename T>                                                                                                \
   __aicore_inline__ void builtin##_count(__ubuf__ T *dst, __ubuf__ T *src0, __ubuf__ T *src1, uint32_t count,          \
-                                         uint64_t brc_mode = vBinary::kBrcNone) {                                      \
+                                         uint64_t brc_mode = vBinary::kBrcNone, uint32_t brc_row = 0) {                \
     __VEC_SCOPE__ {                                                                                                    \
       RegTensor<T> vreg0;                                                                                              \
       RegTensor<T> vreg1;                                                                                              \
@@ -228,6 +228,102 @@ __simd_callee__ __aicore_inline__ void LoadBroadcastScalar(RegTensor<T> &vreg, _
             vlds(vreg1, src1, i * sregLower, NORM);                                                                    \
             builtin(vreg2, vreg0, vreg1, stPreg, MODE_ZEROING);                                                        \
             vsts(vreg2, dst, i * sregLower, distValue, stPreg);                                                        \
+          }                                                                                                            \
+        }                                                                                                              \
+      } else if (ALLOW_BRC_ROW && brc_mode == vBinary::kBrcRowRhs) {                                                   \
+        if constexpr (ALLOW_BRC_ROW) {                                                                                 \
+          if constexpr (sizeof(T) != 8) {                                                                              \
+            vector_bool fullMask = CreateMask<T>();                                                                    \
+            if (brc_row == sregLower) {                                                                                \
+              uint16_t rows = static_cast<uint16_t>(count / sregLower);                                                \
+              for (uint16_t r = 0; r < rows; ++r) {                                                                    \
+                LoadBroadcastScalar(vreg1, src1, r);                                                                   \
+                uint32_t off = static_cast<uint32_t>(r) * sregLower;                                                   \
+                vlds(vreg0, src0, off, NORM);                                                                          \
+                builtin(vreg2, vreg0, vreg1, fullMask, MODE_ZEROING);                                                  \
+                vsts(vreg2, dst, off, distValue, fullMask);                                                            \
+              }                                                                                                        \
+            } else if (brc_row == 2 * sregLower) {                                                                     \
+              uint16_t rows = static_cast<uint16_t>(count / (2 * sregLower));                                          \
+              RegTensor<T> vreg3, vreg4;                                                                               \
+              for (uint16_t r = 0; r < rows; ++r) {                                                                    \
+                LoadBroadcastScalar(vreg1, src1, r);                                                                   \
+                uint32_t off = static_cast<uint32_t>(r) * (2 * sregLower);                                             \
+                vlds(vreg0, src0, off, NORM);                                                                          \
+                vlds(vreg3, src0, off + sregLower, NORM);                                                              \
+                builtin(vreg2, vreg0, vreg1, fullMask, MODE_ZEROING);                                                  \
+                builtin(vreg4, vreg3, vreg1, fullMask, MODE_ZEROING);                                                  \
+                vsts(vreg2, dst, off, distValue, fullMask);                                                            \
+                vsts(vreg4, dst, off + sregLower, distValue, fullMask);                                                \
+              }                                                                                                        \
+            } else if (brc_row == 4 * sregLower) {                                                                     \
+              uint16_t rows = static_cast<uint16_t>(count / (4 * sregLower));                                          \
+              RegTensor<T> vreg3, vreg4;                                                                               \
+              for (uint16_t r = 0; r < rows; ++r) {                                                                    \
+                LoadBroadcastScalar(vreg1, src1, r);                                                                   \
+                uint32_t off = static_cast<uint32_t>(r) * (4 * sregLower);                                             \
+                vlds(vreg0, src0, off, NORM);                                                                          \
+                vlds(vreg3, src0, off + sregLower, NORM);                                                              \
+                builtin(vreg2, vreg0, vreg1, fullMask, MODE_ZEROING);                                                  \
+                builtin(vreg4, vreg3, vreg1, fullMask, MODE_ZEROING);                                                  \
+                vsts(vreg2, dst, off, distValue, fullMask);                                                            \
+                vsts(vreg4, dst, off + sregLower, distValue, fullMask);                                                \
+                vlds(vreg0, src0, off + 2 * sregLower, NORM);                                                          \
+                vlds(vreg3, src0, off + 3 * sregLower, NORM);                                                          \
+                builtin(vreg2, vreg0, vreg1, fullMask, MODE_ZEROING);                                                  \
+                builtin(vreg4, vreg3, vreg1, fullMask, MODE_ZEROING);                                                  \
+                vsts(vreg2, dst, off + 2 * sregLower, distValue, fullMask);                                            \
+                vsts(vreg4, dst, off + 3 * sregLower, distValue, fullMask);                                            \
+              }                                                                                                        \
+            } else if (brc_row == 8 * sregLower) {                                                                     \
+              uint16_t half_rows = static_cast<uint16_t>(count / (4 * sregLower));                                     \
+              RegTensor<T> vreg3, vreg4;                                                                               \
+              for (uint16_t k = 0; k < half_rows; ++k) {                                                               \
+                LoadBroadcastScalar(vreg1, src1, k >> 1);                                                              \
+                uint32_t off = static_cast<uint32_t>(k) * (4 * sregLower);                                             \
+                vlds(vreg0, src0, off, NORM);                                                                          \
+                vlds(vreg3, src0, off + sregLower, NORM);                                                              \
+                builtin(vreg2, vreg0, vreg1, fullMask, MODE_ZEROING);                                                  \
+                builtin(vreg4, vreg3, vreg1, fullMask, MODE_ZEROING);                                                  \
+                vsts(vreg2, dst, off, distValue, fullMask);                                                            \
+                vsts(vreg4, dst, off + sregLower, distValue, fullMask);                                                \
+                vlds(vreg0, src0, off + 2 * sregLower, NORM);                                                          \
+                vlds(vreg3, src0, off + 3 * sregLower, NORM);                                                          \
+                builtin(vreg2, vreg0, vreg1, fullMask, MODE_ZEROING);                                                  \
+                builtin(vreg4, vreg3, vreg1, fullMask, MODE_ZEROING);                                                  \
+                vsts(vreg2, dst, off + 2 * sregLower, distValue, fullMask);                                            \
+                vsts(vreg4, dst, off + 3 * sregLower, distValue, fullMask);                                            \
+              }                                                                                                        \
+            } else {                                                                                                   \
+              uint16_t rows = static_cast<uint16_t>(count / brc_row);                                                  \
+              uint16_t row_rep = static_cast<uint16_t>(CeilDiv(brc_row, sregLower));                                   \
+              for (uint16_t r = 0; r < rows; ++r) {                                                                    \
+                LoadBroadcastScalar(vreg1, src1, r);                                                                   \
+                uint32_t row_off = static_cast<uint32_t>(r) * brc_row;                                                 \
+                uint32_t rem = brc_row;                                                                                \
+                for (uint16_t j = 0; j < row_rep; ++j) {                                                               \
+                  stPreg = UpdateMask<T>(rem);                                                                         \
+                  vlds(vreg0, src0, row_off + j * sregLower, NORM);                                                    \
+                  builtin(vreg2, vreg0, vreg1, stPreg, MODE_ZEROING);                                                  \
+                  vsts(vreg2, dst, row_off + j * sregLower, distValue, stPreg);                                        \
+                }                                                                                                      \
+              }                                                                                                        \
+            }                                                                                                          \
+          } else {                                                                                                     \
+            uint16_t rows = static_cast<uint16_t>(count / brc_row);                                                    \
+            uint16_t row_rep = static_cast<uint16_t>(CeilDiv(brc_row, sregLower));                                     \
+            for (uint16_t r = 0; r < rows; ++r) {                                                                      \
+              LoadBroadcastScalar(vreg1, src1, r);                                                                     \
+              uint32_t row_off = static_cast<uint32_t>(r) * brc_row;                                                   \
+              uint32_t rem = brc_row;                                                                                  \
+              for (uint16_t j = 0; j < row_rep; ++j) {                                                                 \
+                stPreg = UpdateMask<T>(rem);                                                                           \
+                vlds((vector_2xvl_s64 &)vreg0, src0, row_off + j * sregLower);                                         \
+                builtin((vector_2xvl_s64 &)vreg2, (vector_2xvl_s64 &)vreg0, (vector_2xvl_s64 &)vreg1, stPreg,          \
+                        MODE_ZEROING);                                                                                 \
+                vsts((vector_2xvl_s64 &)vreg2, dst, row_off + j * sregLower, stPreg);                                  \
+              }                                                                                                        \
+            }                                                                                                          \
           }                                                                                                            \
         }                                                                                                              \
       } else if (!ALLOW_BRC_LHS || brc_mode == vBinary::kBrcRhs) {                                                     \
@@ -266,8 +362,10 @@ __simd_callee__ __aicore_inline__ void LoadBroadcastScalar(RegTensor<T> &vreg, _
     }                                                                                                                  \
   }
 
-#define DECLARE_BINARY(builtin) DECLARE_BINARY_IMPL(builtin, false)
-#define DECLARE_BINARY_NONCOMM(builtin) DECLARE_BINARY_IMPL(builtin, true)
+#define DECLARE_BINARY(builtin) DECLARE_BINARY_IMPL(builtin, false, false)
+#define DECLARE_BINARY_NONCOMM(builtin) DECLARE_BINARY_IMPL(builtin, true, false)
+#define DECLARE_BINARY_ROW(builtin) DECLARE_BINARY_IMPL(builtin, false, true)
+#define DECLARE_BINARY_NONCOMM_ROW(builtin) DECLARE_BINARY_IMPL(builtin, true, true)
 
 #define DECLARE_BINARY_MASK(builtin)                                                                          \
   template <typename T>                                                                                       \
@@ -408,9 +506,9 @@ __aicore_inline__ void Fma(bcodeptr_t pc, uint64_t head) {
   }
 }
 
-DECLARE_BINARY(vadd)
-DECLARE_BINARY_NONCOMM(vsub)
-DECLARE_BINARY(vmul)
+DECLARE_BINARY_ROW(vadd)
+DECLARE_BINARY_NONCOMM_ROW(vsub)
+DECLARE_BINARY_ROW(vmul)
 DECLARE_BINARY_NONCOMM(vdiv)
 DECLARE_BINARY(vmax)
 DECLARE_BINARY(vmin)
@@ -558,14 +656,14 @@ __aicore_inline__ void VectorDupCount(__ubuf__ T *dst, T scalar, uint32_t count)
     builtin##_count(xd, xn, op.count);              \
   } while (0)
 
-#define BINARY(pc, builtin, head, tile, VTYPE)           \
-  do {                                                   \
-    vBinary op;                                          \
-    vBinary::Decode(pc, head, op);                       \
-    __ubuf__ VTYPE *xm = (__ubuf__ VTYPE *)(op.xm);      \
-    __ubuf__ VTYPE *xd = (__ubuf__ VTYPE *)(op.xd);      \
-    __ubuf__ VTYPE *xn = (__ubuf__ VTYPE *)(op.xn);      \
-    builtin##_count(xd, xn, xm, op.count, op.brc_mode);  \
+#define BINARY(pc, builtin, head, tile, VTYPE)                             \
+  do {                                                                     \
+    vBinary op;                                                            \
+    vBinary::Decode(pc, head, op);                                         \
+    __ubuf__ VTYPE *xm = (__ubuf__ VTYPE *)(op.xm);                        \
+    __ubuf__ VTYPE *xd = (__ubuf__ VTYPE *)(op.xd);                        \
+    __ubuf__ VTYPE *xn = (__ubuf__ VTYPE *)(op.xn);                        \
+    builtin##_count(xd, xn, xm, op.count, op.brc_mode, op.brc_row);        \
   } while (0)
 
 template <typename DST_TYPE, typename SRC_TYPE, RoundMode R = RoundMode::CAST_ROUND>
@@ -922,26 +1020,6 @@ __aicore_inline__ void BroadcastS(bcodeptr_t pc, uint64_t head, uint64_t tile) {
 }
 
 template <typename T>
-__aicore_inline__ void ExpandBroadcastX(__ubuf__ T *xd, const vBroadcastX &op) {
-  uint32_t block_size = 32 / sizeof(T);
-  uint32_t count_blocks = static_cast<uint32_t>(op.count) / block_size;
-  for (uint16_t k = 0; k < (uint16_t)op.iter_num; k++) {
-    __ubuf__ T *row = xd + k * op.count * op.lead_num;
-    uint32_t copied_blocks = sizeof(T) == 8 ? 16 : 8;
-    while ((copied_blocks << 1) <= count_blocks) {
-      copy_ubuf_to_ubuf(row + copied_blocks * block_size, row, 0, op.lead_num, copied_blocks,
-                        count_blocks - copied_blocks, count_blocks - copied_blocks);
-      copied_blocks <<= 1;
-    }
-    if (copied_blocks < count_blocks) {
-      uint32_t tail_blocks = count_blocks - copied_blocks;
-      copy_ubuf_to_ubuf(row + copied_blocks * block_size, row, 0, op.lead_num, tail_blocks,
-                        count_blocks - tail_blocks, count_blocks - tail_blocks);
-    }
-  }
-}
-
-template <typename T>
 __aicore_inline__ void BroadcastX(bcodeptr_t pc, uint64_t head, uint64_t tile) {
   vBroadcastX op;
   vBroadcastX::Decode(pc, head, op);
@@ -950,8 +1028,8 @@ __aicore_inline__ void BroadcastX(bcodeptr_t pc, uint64_t head, uint64_t tile) {
   __VEC_SCOPE__ {
     RegTensor<T> vreg0;
     uint32_t sregLower = BlockNum(T);
-    uint32_t max_block = min(sregLower, static_cast<uint32_t>(op.count));
-    vector_bool stPreg = UpdateMask<T>(max_block);
+    uint32_t count = static_cast<uint32_t>(op.count);
+    uint16_t repeat = static_cast<uint16_t>(CeilDiv(count, sregLower));
     constexpr auto distValue = std::integral_constant<DistVST, DistSTValue<T>()>();
     for (uint16_t k = 0; k < (uint16_t)op.iter_num; k++) {
       for (uint16_t i = 0; i < (uint16_t)op.lead_num; i++) {
@@ -967,18 +1045,18 @@ __aicore_inline__ void BroadcastX(bcodeptr_t pc, uint64_t head, uint64_t tile) {
         } else {
           vlds(vreg0, xn, xn_offset, BRC_B8);
         }
-        uint32_t xd_offset = k * op.count * op.lead_num + i * op.count;
-        if constexpr (sizeof(T) == 8) {
-          vsts((vector_2xvl_s64 &)vreg0, xd, xd_offset, stPreg);
-        } else {
-          vsts(vreg0, xd, xd_offset, distValue, stPreg);
+        uint32_t xd_offset = k * count * op.lead_num + i * count;
+        uint32_t rem = count;
+        for (uint16_t j = 0; j < repeat; ++j) {
+          vector_bool stPreg = UpdateMask<T>(rem);
+          if constexpr (sizeof(T) == 8) {
+            vsts((vector_2xvl_s64 &)vreg0, xd, xd_offset + j * sregLower, stPreg);
+          } else {
+            vsts(vreg0, xd, xd_offset + j * sregLower, distValue, stPreg);
+          }
         }
       }
     }
-  }
-
-  if (op.count > BlockNum(T)) {
-    ExpandBroadcastX(xd, op);
   }
 }
 
