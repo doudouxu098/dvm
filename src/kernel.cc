@@ -3093,6 +3093,14 @@ uint64_t SpecVector<dyn_shape>::CodeGen() {
   if (!fall_kernel_) BuildFallKernel(dyn_shape);
   if (!NormBuild()) return FallCodeGen();
   PrepareTiling();
+  if (unlikely(!tile_size_)) {
+    std::vector<NDObject *> cleans;
+    CollectIdle(cleans);
+    if (!cleans.empty() && !post_reduces_.empty()) return FallCodeGen();
+    use_fall_ = false;
+    UpdateIdle(cleans);
+    return 0;
+  }
   int64_t live_peak = Analyze();
   int64_t tile_size_limit = TileSizeLimit(live_peak);
   if (reduce_fall_check(tile_size_limit)) {
@@ -3103,10 +3111,6 @@ uint64_t SpecVector<dyn_shape>::CodeGen() {
     return FallCodeGen();
   }
   use_fall_ = false;
-  if (unlikely(!tile_size_)) {
-    ProcessIdle();
-    return 0;
-  }
   uint64_t core_limit = g_system.CoreNum();
   TileUpdate update;
   ShapeTiling(tile_size_limit, core_limit, update);
