@@ -48,6 +48,16 @@ def test_spec_fall_reshape():
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+def test_spec_empty_sum_add():
+    t = Tester("vector:spec")
+    x = t.load(np.empty((2, 0, 16), dtype=np.float32))
+    s = t.sum(x, [1], True)
+    t.spec_next()
+    t.store_expect(t.add(s, 3.0), np.full((2, 1, 16), 3.0, dtype=np.float32), eps=0)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.parametrize('shape_a, dims', [[[2, 30, 8000], (1,)], [[4, 128], (0,)], [[3, 40], (1,)], [[500], (0,)]])
 def test_spec_fall_reduce(shape_a, dims):
     t = Tester("vector:spec")
